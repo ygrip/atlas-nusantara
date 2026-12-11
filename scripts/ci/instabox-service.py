@@ -100,6 +100,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authenticated():
             return
+        if self.path == "/readyz":
+            self.respond(200, {"ready": True})
+            return
         match = JOB.fullmatch(self.path)
         with self.server.lock:
             job = self.server.jobs.get(match.group(1)) if match else None

@@ -39,6 +39,38 @@ jobs:
               --output "$body" --write-out '%{http_code}' "$@"
           }
 
+          # A readiness GET can wake the VM safely; never use the build POST to wake it.
+          wake_start=$SECONDS
+          wake_deadline=$((SECONDS + 180))
+          while :; do
+            remaining=$((wake_deadline - SECONDS))
+            if (( remaining <= 0 )); then
+              echo 'InstaBox readiness timed out; no build was submitted.' >&2
+              exit 1
+            fi
+            (( remaining <= 15 )) || remaining=15
+            code=$(curl --disable --silent --proto '=https' --connect-timeout 5 --max-time "$remaining" \
+              --max-filesize 65536 --header "Authorization: Bearer $INSTABOX_CI_TOKEN" --header "X-Instabox-CI-Token: $INSTABOX_CI_TOKEN" \
+              --output "$body" --write-out '%{http_code}' "$base/readyz") || code=000
+            case "$code" in
+              200)
+                jq -e '.ready == true' "$body" >/dev/null || {
+                  echo 'Invalid InstaBox readiness response; no build was submitted.' >&2
+                  exit 1
+                }
+                echo "InstaBox service ready after $((SECONDS - wake_start)) seconds."
+                break ;;
+              000|408|429|500|502|503|504)
+                remaining=$((wake_deadline - SECONDS))
+                if (( remaining > 5 )); then sleep 5
+                elif (( remaining > 0 )); then sleep "$remaining"
+                fi ;;
+              *)
+                echo "InstaBox readiness returned HTTP $code; no build was submitted." >&2
+                exit 1 ;;
+            esac
+          done
+
           # Do not retry an ambiguous POST: it may already have queued a build.
           payload=$(jq -cn --arg sha "$GITHUB_SHA" '{sha: $sha}')
           if ! code=$(request --request POST --header 'Content-Type: application/json' \
