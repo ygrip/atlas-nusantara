@@ -76,3 +76,7 @@ Add mountain, volcano or landmark points through the typed [overlay contract](do
 Design, assets and screenshots: [DESIGN.md](docs/DESIGN.md), [ASSETS.md](docs/ASSETS.md). Other guides: [architecture](docs/ARCHITECTURE.md), [ingestion](docs/INGESTION.md), [PWA](docs/PWA.md), [localization](docs/I18N.md), [sharing](docs/SHARING.md), [BMKG CAP](docs/BMKG_CAP.md), [hazard pipeline](docs/HAZARD_PIPELINE.md), [optional push prototype](docs/PUSH.md).
 
 Human translation review, authoritative 2025 boundary certification, BNPB/InaRISK adapters and reuse review, live source activation, browser push delivery and native-device testing remain release work.
+
+## Licensing
+
+Original software is licensed under [MPL 2.0](LICENSE). Datasets, editorial material, media, third-party assets, and project branding have separate rights. See the [licensing scope and source credits](LICENSING.md) before redistributing anything other than original code.
