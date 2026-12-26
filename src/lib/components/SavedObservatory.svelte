@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { hazardDayWindow } from '$lib/data/hazard-window';
   import { Activity, Bell, CloudSun, Flame } from '@lucide/svelte';
   import { m } from '$lib/i18n/messages';
   import { getLocale } from '$lib/paraglide/runtime.js';
-  import { activeWarnings, type HazardSnapshot } from '$lib/data/hazards';
+  import { activeWarnings, currentHazardEvents, type HazardSnapshot } from '$lib/data/hazards';
   import { loadEarthquakes, type EarthquakeArchive } from '$lib/data/earthquakes';
   import { loadHazards } from '$lib/data/hazards';
   import { afterLoadIdle } from '$lib/perf/idle';
@@ -17,6 +18,7 @@
   let hazards = $state<HazardSnapshot>();
   let forecast = $state<ForecastSnapshot>();
   let loaded = $state(false);
+  let now = $state(Date.now());
 
   onMount(() => {
     const controller = new AbortController();
@@ -28,11 +30,18 @@
         loadForecast(assetUrl('/data/weather/forecast.json'), controller.signal).then(value => { forecast = value; })
       ]).then(() => { if (!controller.signal.aborted) loaded = true; });
     });
-    return () => { cancel(); controller.abort(); };
+    const clock = setInterval(() => {
+      const previousDay = hazardDayWindow(now).start;
+      now = Date.now();
+      if (loaded && previousDay !== hazardDayWindow(now).start && !document.hidden && navigator.onLine) {
+        void loadHazards().then(value => { if (!controller.signal.aborted && value) hazards = value; });
+      }
+    }, 60_000);
+    return () => { clearInterval(clock); cancel(); controller.abort(); };
   });
 
-  const warningCount = $derived(hazards ? activeWarnings(hazards, Date.now()).length : 0);
-  const reportCount = $derived(hazards ? hazards.events.items.length : 0);
+  const warningCount = $derived(hazards ? activeWarnings(hazards, now).length : 0);
+  const reportCount = $derived(hazards ? currentHazardEvents(hazards, now).length : 0);
   const quakeCount = $derived(earthquakes ? earthquakes.events.length : 0);
   const forecastPoints = $derived(forecast ? forecast.points.length : 0);
   const largest = $derived.by(() => {

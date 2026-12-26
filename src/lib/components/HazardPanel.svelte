@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { hazardDayWindow } from '$lib/data/hazard-window';
   import { m } from '$lib/i18n/messages';
   import { getLocale } from '$lib/paraglide/runtime.js';
   import WarningList from './WarningList.svelte';
-  import { activeWarnings, eventColor, eventLabel, EVENT_KINDS, kindLabel, loadHazards, severityColor, type DisasterEvent, type EventKind, type HazardSnapshot, type HazardWarning } from '$lib/data/hazards';
+  import { activeWarnings, currentHazardEvents, eventColor, eventLabel, EVENT_KINDS, kindLabel, loadHazards, severityColor, type DisasterEvent, type EventKind, type HazardSnapshot, type HazardWarning } from '$lib/data/hazards';
 
   let { kind }: { kind: 'reports' | 'warnings' } = $props();
   let snapshot = $state<HazardSnapshot | undefined>();
@@ -12,14 +13,14 @@
 
   const MAX_VISIBLE = 50;
   let kindFilter = $state<EventKind | 'all'>('all');
+  const currentEvents = $derived(snapshot ? currentHazardEvents(snapshot, now) : []);
   const filteredEvents = $derived.by((): DisasterEvent[] => {
-    if (!snapshot) return [];
-    const matching = snapshot.events.items.filter(event => kindFilter === 'all' || event.kind === kindFilter);
+    const matching = currentEvents.filter(event => kindFilter === 'all' || event.kind === kindFilter);
     return [...matching].sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt));
   });
   const events = $derived(filteredEvents.slice(0, MAX_VISIBLE));
   function countOf(kind: EventKind): number {
-    return snapshot?.events.items.filter(event => event.kind === kind).length ?? 0;
+    return currentEvents.filter(event => event.kind === kind).length;
   }
   function impactText(event: DisasterEvent): string {
     const impact = event.impact;
@@ -51,10 +52,15 @@
     };
     refresh();
     const timer = setInterval(() => { if (!document.hidden && navigator.onLine) refresh(); }, 15 * 60_000);
-    const clock = setInterval(() => { now = Date.now(); }, 60_000);
+    const clock = setInterval(() => {
+      const previousDay = hazardDayWindow(now).start;
+      now = Date.now();
+      if (previousDay !== hazardDayWindow(now).start && !document.hidden && navigator.onLine) refresh();
+    }, 60_000);
     return () => { active = false; clearInterval(timer); clearInterval(clock); };
   });
 
+  function day(value: string) { return new Intl.DateTimeFormat(getLocale(), { dateStyle: 'medium', timeZone: 'Asia/Jakarta' }).format(new Date(value)) + ' (WIB)'; }
   function date(value: string) { return new Intl.DateTimeFormat(getLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value)); }
 </script>
 
@@ -71,11 +77,11 @@
     <div class="hazard-summary">
       <strong>{#if kind === 'reports'}{filteredEvents.length}{:else}{warnings.length}{/if}</strong>
       <span>{#if kind === 'reports'}{m.hazard_reports_count()}{:else}{m.hazard_warnings_count()}{/if}</span>
-      <small>{m.ingested_time()}: {date(snapshot.fetchedAt)}</small>
+      <small>{#if kind === 'reports' && snapshot.events.window}{day(snapshot.events.window.start)} · {/if}{m.ingested_time()}: {date(snapshot.fetchedAt)}</small>
     </div>
     {#if kind === 'reports'}
       <div class="kind-filter" role="group" aria-label={m.hazard_kind_all()}>
-        <button type="button" aria-pressed={kindFilter === 'all'} onclick={() => kindFilter = 'all'}>{m.hazard_kind_all()} · {snapshot.events.items.length}</button>
+        <button type="button" aria-pressed={kindFilter === 'all'} onclick={() => kindFilter = 'all'}>{m.hazard_kind_all()} · {currentEvents.length}</button>
         {#each EVENT_KINDS as eventKind (eventKind)}
           <button type="button" aria-pressed={kindFilter === eventKind} onclick={() => kindFilter = eventKind}>{kindLabel(eventKind)} · {countOf(eventKind)}</button>
         {/each}

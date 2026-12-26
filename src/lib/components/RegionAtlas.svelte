@@ -24,6 +24,7 @@
   import { loadEarthquakes, type EarthquakeArchive } from '$lib/data/earthquakes';
   import { cuisineOverlay, isCuisineLayer, loadCuisineIndex, loadProvinceCuisine, type CuisineCatalog, type CuisineIndex } from '$lib/data/cuisine';
   import { loadHazards, type HazardSnapshot } from '$lib/data/hazards';
+  import { hazardDayWindow } from '$lib/data/hazard-window';
   import { earthquakeOverlay, loadPointOverlay, OVERLAY_DEFINITIONS, reportsOverlay, warningsOverlay, type PointOverlay } from '$lib/map/overlays';
   import { latestYear, loadPopulation, type PopulationData } from '$lib/data/population';
   import { populationHeatmap } from '$lib/data/population-heatmap';
@@ -62,6 +63,7 @@
   let selectionVersion = 0;
   let earthquakeArchive: EarthquakeArchive | undefined;
   let hazardSnapshot: HazardSnapshot | undefined;
+  let hazardClock = Date.now();
   let destinationCatalog: DestinationCatalog | undefined;
   let destinationIndex: DestinationIndex | undefined;
   // Cuisine follows the same pattern as flora and fauna: a small index, one lazy shard per province, a national file for download only.
@@ -110,7 +112,7 @@
     if (layer === 'destinations' && destinationIndex) activeOverlay = destinationOverlay(national, destinationIndex, province?.code);
     else if (layer === 'cuisine' && cuisineIndex) activeOverlay = cuisineOverlay(national, cuisineIndex, province?.code);
     else if (isSpeciesKind(layer) && speciesIndexes[layer]) activeOverlay = speciesOverlay(layer, national, speciesIndexes[layer], province?.code);
-    else activeOverlay = resolveOverlay(layer, earthquakeArchive, hazardSnapshot, customOverlay);
+    else activeOverlay = resolveOverlay(layer, earthquakeArchive, hazardSnapshot, customOverlay, hazardClock);
   }
   $: void loadCustomOverlay(layer);
   import { ADMIN_DATA_PATH, CODE_EDITION, GEOMETRY_DATA_PATH } from '$lib/atlas/edition';
@@ -257,7 +259,10 @@
   function refreshLayerData(activeLayer: string) {
     if (!active) return;
     if (activeLayer === 'earthquake') void loadEarthquakes().then(archive => { if (active && archive) earthquakeArchive = archive; });
-    if (activeLayer === 'incident' || activeLayer === 'hazard') void loadHazards().then(snapshot => { if (active && snapshot) hazardSnapshot = snapshot; });
+    if (activeLayer === 'incident' || activeLayer === 'hazard') {
+      hazardClock = Date.now();
+      void loadHazards().then(snapshot => { if (active && snapshot) { hazardSnapshot = snapshot; hazardClock = Date.now(); } });
+    }
   }
   $: if (active) refreshLayerData(layer);
 
@@ -266,7 +271,14 @@
     void initializeSelection(initial.signal);
     active = true;
     const earthquakeTimer = setInterval(() => { if (!document.hidden && navigator.onLine) refreshLayerData(layer); }, 15 * 60_000);
-    return () => { active = false; clearInterval(earthquakeTimer); initial.abort(); controller?.abort(); overlayRequest?.abort(); destinationIndexRequest?.abort(); destinationRequest?.abort(); speciesRequest?.abort(); cuisineRequest?.abort(); generation++; };
+    const hazardTimer = setInterval(() => {
+      if (layer !== 'incident' && layer !== 'hazard') return;
+      const time = Date.now();
+      const crossedDay = hazardDayWindow(hazardClock).start !== hazardDayWindow(time).start;
+      if (crossedDay || layer === 'hazard') hazardClock = time;
+      if (crossedDay && !document.hidden && navigator.onLine) refreshLayerData(layer);
+    }, 60_000);
+    return () => { active = false; clearInterval(earthquakeTimer); clearInterval(hazardTimer); initial.abort(); controller?.abort(); overlayRequest?.abort(); destinationIndexRequest?.abort(); destinationRequest?.abort(); speciesRequest?.abort(); cuisineRequest?.abort(); generation++; };
   });
 
   async function ensureDestinationIndex() {
@@ -520,10 +532,10 @@
     updateUrl();
   }
 
-  function resolveOverlay(id: string, archive: EarthquakeArchive | undefined, hazards: HazardSnapshot | undefined, custom: PointOverlay | undefined): PointOverlay | undefined {
+  function resolveOverlay(id: string, archive: EarthquakeArchive | undefined, hazards: HazardSnapshot | undefined, custom: PointOverlay | undefined, hazardNow: number): PointOverlay | undefined {
     if (id === 'earthquake' && archive) return earthquakeOverlay(archive);
-    if (id === 'incident' && hazards) return reportsOverlay(hazards);
-    if (id === 'hazard' && hazards) return warningsOverlay(hazards, Date.now());
+    if (id === 'incident' && hazards) return reportsOverlay(hazards, hazardNow);
+    if (id === 'hazard' && hazards) return warningsOverlay(hazards, hazardNow);
     if (custom?.id === id) return custom;
     return undefined;
   }

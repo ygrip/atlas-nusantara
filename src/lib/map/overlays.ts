@@ -1,6 +1,6 @@
 import { m } from '$lib/i18n/messages';
 import type { EarthquakeArchive } from '$lib/data/earthquakes';
-import { activeWarnings, eventColor, eventLabel, EVENT_KINDS, EVENT_TYPES, hasMapPoint, kindLabel, kindSymbol, severityColor, type HazardSnapshot } from '$lib/data/hazards';
+import { activeWarnings, currentHazardEvents, eventColor, eventLabel, EVENT_KINDS, EVENT_TYPES, hasMapPoint, kindLabel, kindSymbol, severityColor, type HazardSnapshot } from '$lib/data/hazards';
 
 import type { OverlayDefinition, PointOverlay } from './overlay-contract';
 export { loadPointOverlay, validatePointOverlay } from './overlay-contract';
@@ -36,8 +36,8 @@ export function earthquakeOverlay(archive: EarthquakeArchive): PointOverlay {
 }
 
 /** Disaster events from every pipeline source. Only events with a real or regency-centre point are pinned. */
-export function reportsOverlay(snapshot: HazardSnapshot): PointOverlay {
-  const pinned = snapshot.events.items.filter(hasMapPoint);
+export function reportsOverlay(snapshot: HazardSnapshot, now = Date.now()): PointOverlay {
+  const pinned = currentHazardEvents(snapshot, now).filter(hasMapPoint);
   const presentTypes = EVENT_TYPES.filter(type => pinned.some(event => event.type === type));
   const presentKinds = EVENT_KINDS.filter(kind => pinned.some(event => event.kind === kind));
   const typeLegend = presentTypes.map(type => ({ label: eventLabel(type), color: eventColor(type), symbol: 'circle' as const }));

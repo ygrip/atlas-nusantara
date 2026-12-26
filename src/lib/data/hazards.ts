@@ -1,5 +1,6 @@
 import { m } from '$lib/i18n/messages';
 import { isBmkgSource, loadSavedSnapshot } from './saved-snapshot.ts';
+import { hazardDayWindow, isHazardEventWindow, visibleHazardEvents, type HazardEventWindow } from './hazard-window.ts';
 
 /** Disaster types: PetaBencana's six plus the BNPB/news categories (landslide, drought, tide, tsunami). */
 export const EVENT_TYPES = ['flood', 'landslide', 'earthquake', 'volcano', 'fire', 'haze', 'wind', 'drought', 'tide', 'tsunami'] as const;
@@ -80,7 +81,7 @@ export interface HazardSnapshot {
   kind: 'hazard-snapshot';
   fetchedAt: string;
   warnings: SourceBlock & { coverage: string; items: HazardWarning[] };
-  events: { sources: EventSource[]; items: DisasterEvent[] };
+  events: { sources: EventSource[]; items: DisasterEvent[]; window?: HazardEventWindow };
   pipeline: { mergedNews: number; sources: PipelineSourceStatus[] };
 }
 
@@ -92,8 +93,9 @@ let pending: Promise<HazardSnapshot | undefined> | undefined;
 let cachedAt = 0;
 
 export async function loadHazards(): Promise<HazardSnapshot | undefined> {
-  if (!pending || Date.now() - cachedAt >= 15 * 60_000) {
-    cachedAt = Date.now();
+  const now = Date.now();
+  if (!pending || now - cachedAt >= 15 * 60_000 || hazardDayWindow(now).start !== hazardDayWindow(cachedAt).start) {
+    cachedAt = now;
     pending = loadSavedSnapshot('/data/observations/hazards.json', isHazardSnapshot);
   }
   return pending;
@@ -151,6 +153,7 @@ export function isHazardSnapshot(value: unknown): value is HazardSnapshot {
   if (!warnings || !events || !pipeline || !Array.isArray(warnings.items) || !Array.isArray(events.items) || !Array.isArray(events.sources)) return false;
   if (warnings.items.length > MAX_WARNINGS || events.items.length > MAX_EVENTS || events.sources.length > MAX_SOURCES) return false;
   if (!isBmkgSource(warnings.sourceUrl) || !isBmkgSource(warnings.termsUrl)) return false;
+  if (events.window !== undefined && (!isHazardEventWindow(events.window) || events.items.some(item => Date.parse(item.occurredAt) < Date.parse(events.window!.start) || Date.parse(item.occurredAt) >= Date.parse(events.window!.end)))) return false;
   if (!events.sources.every(isEventSource) || !events.items.every(isDisasterEvent) || !warnings.items.every(isHazardWarning)) return false;
   return hasUniqueIds(warnings.items) && hasUniqueIds(events.items);
 }
@@ -212,4 +215,9 @@ export function hasMapPoint(event: DisasterEvent): boolean {
 
 export function activeWarnings(snapshot: HazardSnapshot, now: number): HazardWarning[] {
   return snapshot.warnings.items.filter(item => Date.parse(item.expires) > now);
+}
+
+/** A stale live day must never show as today's incident report. */
+export function currentHazardEvents(snapshot: HazardSnapshot, now: number): DisasterEvent[] {
+  return visibleHazardEvents(snapshot.events.items, snapshot.events.window, now);
 }
