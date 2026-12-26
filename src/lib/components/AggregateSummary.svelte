@@ -10,7 +10,7 @@
   import { observatoryKind, type ObservatoryKind } from '$lib/data/observatory';
   type Kind = ObservatoryKind;
   interface Source { id: string; name: string; type?: Kind | null; status: string; intervalMinutes: number; lastSuccessAt?: string; nextDueAt?: string; sourceUrl: string; termsUrl: string }
-  interface Summary { generatedAt: string; retentionDays: number; counts: Record<Kind, number>; sources: Source[]; observations: { type: Kind; properties: Record<string, unknown> }[]; derivedFacts: {id: string; value: string | number}[] }
+  interface Summary { generatedAt: string; countsAsOf?: string; retentionDays: number; counts: Record<Kind, number>; sources: Source[]; observations: { type: Kind; properties: Record<string, unknown> }[]; derivedFacts: {id: string; value: string | number}[] }
   /** The selected map layer decides which collector's figures are shown. */
   export let layer = 'warning';
   export let onsummary: ((value: ShareSummary | undefined) => void) | undefined = undefined;
@@ -59,7 +59,7 @@
         if (request.signal.aborted || publicationExpired(publication.validUntil)) return;
         summary = payload;
         validUntil = publication.validUntil;
-        onsummary?.({ generatedAt: payload.generatedAt, counts: payload.counts, sourceNames: payload.sources.filter((source: Source) => source.lastSuccessAt && !['disabled', 'not-configured'].includes(source.status)).map((source: Source) => source.name) });
+        onsummary?.({ generatedAt: payload.countsAsOf ?? payload.generatedAt, counts: payload.counts, sourceNames: payload.sources.filter((source: Source) => source.lastSuccessAt && !['disabled', 'not-configured'].includes(source.status)).map((source: Source) => source.name) });
     } catch {
       if (!request.signal.aborted) { summary = undefined; validUntil = ''; onsummary?.(undefined); }
     } finally { if (!request.signal.aborted) loading = false; }
@@ -90,7 +90,7 @@
     <p class="summary-window">{m.summary_window()} · {m.ingested_time()}: <time datetime={summary.generatedAt}>{date(summary.generatedAt)}</time></p>
     <div class="summary-counts">
       {#each shownKinds as kind (kind.id)}
-        <article><span class="count-label"><span class="count-icon"><svelte:component this={kind.icon} size={18} aria-hidden="true" /></span>{m[kind.label]()}</span><strong>{new Intl.NumberFormat(getLocale()).format(summary.counts[kind.id])}</strong><small>{m.retained_records()}</small>
+        <article><span class="count-label"><span class="count-icon"><svelte:component this={kind.icon} size={18} aria-hidden="true" /></span>{m[kind.label]()}</span><strong>{new Intl.NumberFormat(getLocale()).format(summary.counts[kind.id])}</strong><small>{m.retained_records()}{#if summary.countsAsOf} · <time datetime={summary.countsAsOf}>{date(summary.countsAsOf)}</time>{/if}</small>
         </article>
       {/each}
     </div>

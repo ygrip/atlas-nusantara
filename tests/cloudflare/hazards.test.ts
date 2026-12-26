@@ -12,6 +12,7 @@ function createDatabase(): D1Database {
   sqlite.exec(readFileSync('cloudflare/migrations/0001_initial.sql', 'utf8'));
   sqlite.exec(readFileSync('cloudflare/migrations/0004_hazard_events.sql', 'utf8'));
   sqlite.exec(readFileSync('cloudflare/migrations/0005_publications.sql', 'utf8'));
+  sqlite.exec(readFileSync('cloudflare/migrations/0009_hazard_query_indexes.sql', 'utf8'));
   function statement(sql: string, values: unknown[] = []) {
     return {
       bind(...bound: unknown[]) { return statement(sql, bound); },
@@ -178,4 +179,19 @@ test('the CAP collector downloads each alert once, bounds new downloads per run 
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('hazard indexes cover newest-first projection and source-specific retention without extra index count', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync('cloudflare/migrations/0004_hazard_events.sql', 'utf8'));
+  const old = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND tbl_name='hazard_events'").get()?.n;
+  db.exec(readFileSync('cloudflare/migrations/0009_hazard_query_indexes.sql', 'utf8'));
+  const after = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND tbl_name='hazard_events'").get()?.n;
+  assert.equal(after, old);
+  const recent = db.prepare('EXPLAIN QUERY PLAN SELECT source_id, kind, payload_json FROM hazard_events ORDER BY occurred_at DESC, id DESC LIMIT ?').all(3000) as Array<{detail:string}>;
+  assert.ok(recent.some(row => row.detail.includes('hazard_events_recent')), JSON.stringify(recent));
+  assert.ok(!recent.some(row => row.detail.includes('TEMP B-TREE')), JSON.stringify(recent));
+  const cleanup = db.prepare("EXPLAIN QUERY PLAN DELETE FROM hazard_events WHERE source_id = ? AND kind = 'event' AND occurred_at < ?").all('bnpb', new Date(now).toISOString()) as Array<{detail:string}>;
+  assert.ok(cleanup.some(row => row.detail.includes('hazard_events_source_kind_date') && row.detail.includes('kind=?')), JSON.stringify(cleanup));
+  db.close();
 });

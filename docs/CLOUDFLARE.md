@@ -62,6 +62,16 @@ Before activation, record dataset-specific `LICENSE`, `LICENSE_URL`, `REVIEWED_B
 
 D1 cleanup deletes observations at 365 days by event or first-seen time; first-seen timestamps never reset. Old provider events cannot be reinserted after expiry. Cold reads independently enforce that cutoff even if deletion is delayed. Physical deletion occurs on successful scheduled execution, not at an exact midnight. Align database backup retention separately. Region codes/boundaries are manually reviewed seeds, not scheduled crawlers.
 
+## D1 read budget and historical counts
+
+Historical Observatory totals are materialized in an internal D1 publication once per hour per approved source set. The exact rolling 30-day predicate is evaluated at `countsAsOf`, including records whose observation timestamp is NULL; the main summary and active-warning data still follow the five-minute scheduler and existing expiry/fail-closed rules. The UI and shared count timestamp use `countsAsOf`. A two-minute D1 lease prevents duplicate refresh scans; a concurrent refresh may use a same-source total for at most two extra minutes, otherwise it waits for a later scheduled attempt. A failed scan releases the lease. Disabled sources never contribute to cached statistics.
+
+The count query uses the existing `observations_source` index for separate non-NULL date and NULL-date seeks rather than scanning the source's entire retained history. Migration `0009_hazard_query_indexes.sql` replaces the two hazard indexes with a global recent-event index and a source/kind/date index, maintaining the same index count. This avoids the large sort and unnecessary row inspection during retention cleanup without adding steady-state indexes. Event and warning retention is unchanged.
+
+Before a production rollout, review and apply the index-only migration using `npx wrangler d1 migrations apply nusantara-atlas --remote` (not as part of local testing). The migration builds replacement indexes and drops the old ones; schedule the one-time work after the 00:00 UTC budget reset when headroom is available. The Worker still works with the old schema, but the hazard query improvement requires the migration. If rolling back code, the replacement indexes remain functionally compatible with the previous SQL.
+
+Compare complete UTC days in D1 Insights (rows_read and rows_written), and inspect the top queries after deployment. Dec 25 UTC baseline: 3,940,881 Atlas rows read, 53,216 rows written, 28,005 queries through 23:56 UTC. Aim for <2M rows read/day at similar traffic and data without exceeding the 100k daily write quota. This is a target, not a guarantee or a hard quota cap; sampling estimates for individual statements can differ from account billing totals. Keep alerts enabled and investigate data growth or new query hot spots; no paid plan or additional service is required by these changes.
+
 ## Local use
 
 ```sh

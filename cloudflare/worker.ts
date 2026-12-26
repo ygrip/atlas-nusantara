@@ -56,6 +56,7 @@ export interface Summary {
   sourceCoverage: 'only sources with verified provider schemas and approved redistribution terms';
   sources: Array<{ id: string; name: string; type: DatasetType | null; status: string; lastSuccessAt: string | null; nextDueAt: string | null; intervalMinutes: number; sourceUrl: string; termsUrl: string; reason?: string }>;
   counts: Record<DatasetType, number>;
+  countsAsOf: string;
   activeWarningCount: number | null;
   observations: Array<{ id: string; type: DatasetType; observedAt: string | null; properties: DatasetRecord['properties'] }>;
   derivedInsights: Array<{ id: string; label: string; count: number; basis: string }>;
@@ -244,7 +245,7 @@ async function fetchSummary(db: D1Database, env: Env, now: number): Promise<Summ
     return result;
   }));
   const nowIso = new Date(now).toISOString();
-  const counts = await readObservationCounts(db, approvedIds, now);
+  const { counts, asOf: countsAsOf } = await readObservationCounts(db, approvedIds, now);
   const nowcast = sources.find(source => source.id === 'bmkg-nowcast');
   let activeWarningCount: number | null = null;
   if (nowcast?.status === 'healthy' && nowcast.lastSuccessAt) {
@@ -262,7 +263,7 @@ async function fetchSummary(db: D1Database, env: Env, now: number): Promise<Summ
   if (earthquakeStats?.max_magnitude !== null && earthquakeStats?.max_magnitude !== undefined) derivedFacts.push({ id: 'max-earthquake-magnitude', label: 'Largest reported earthquake magnitude', value: earthquakeStats.max_magnitude, basis: 'Maximum BMKG-reported magnitude among retained earthquake observations; not a forecast or hazard score.' });
   if (earthquakeStats?.average_magnitude !== null && earthquakeStats?.average_magnitude !== undefined) derivedFacts.push({ id: 'average-earthquake-magnitude', label: 'Average reported earthquake magnitude', value: Number(earthquakeStats.average_magnitude.toFixed(1)), basis: 'Arithmetic mean among retained BMKG earthquake archive rows; source coverage is not a census of all quakes.' });
   if (earthquakeStats?.oldest_observation && earthquakeStats.latest_observation) derivedFacts.push({ id: 'earthquake-coverage-span', label: 'Earthquake archive time span', value: earthquakeStats.oldest_observation + ' to ' + earthquakeStats.latest_observation, basis: 'Earliest and latest retained provider timestamps; not evidence of complete historical coverage.' });
-  return { generatedAt: nowIso, retentionDays: 365, hotWindowDays: 30, summaryScope: 'recent collected observations, not a complete national total', sourceCoverage: 'only sources with verified provider schemas and approved redistribution terms', sources, counts, activeWarningCount, observations, derivedInsights, derivedFacts };
+  return { generatedAt: nowIso, retentionDays: 365, hotWindowDays: 30, summaryScope: 'recent collected observations, not a complete national total', sourceCoverage: 'only sources with verified provider schemas and approved redistribution terms', sources, counts, countsAsOf, activeWarningCount, observations, derivedInsights, derivedFacts };
 }
 
 async function fetchSnapshot(sourceId: string, db: D1Database, env: Env, now: number): Promise<Response> {
@@ -409,8 +410,12 @@ export default {
       }
       return;
     }
-    const result = await runScheduled(env.DB, env);
-    console.log(JSON.stringify({ message: 'scheduled-crawl-complete', ...result }));
+    try {
+      const result = await runScheduled(env.DB, env);
+      console.log(JSON.stringify({ message: 'scheduled-crawl-complete', ...result }));
+    } catch (error) {
+      console.error(JSON.stringify({ message: 'scheduled-crawl-failed', error: errorText(error) }));
+    }
     try {
       const hazards = await runHazardSchedule(env);
       console.log(JSON.stringify({ message: 'hazard-schedule-complete', ...hazards }));

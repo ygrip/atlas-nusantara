@@ -17,6 +17,7 @@ function createDatabase() {
     );
     CREATE INDEX observations_current_warning ON observations(source_id,last_seen_at,expires_at);
     CREATE INDEX observations_expiry ON observations(first_seen_at);
+    CREATE INDEX observations_source ON observations(source_id, observed_at DESC);
     CREATE TABLE publications (key TEXT PRIMARY KEY,payload_json TEXT NOT NULL,generated_at TEXT NOT NULL,valid_until TEXT NOT NULL);
   `);
   const seen: string[] = [];
@@ -35,24 +36,58 @@ function insert(db: DatabaseSync, id: string, source: string, kind: string, firs
     .run(id, source, kind, new Date(first).toISOString(), observed === null ? null : new Date(observed).toISOString(), expiry === null ? null : new Date(expiry).toISOString(), seen === null ? null : new Date(seen).toISOString(), JSON.stringify({ id }));
 }
 
-test('historical summary counts are cached for fifteen minutes and source changes invalidate cache', async () => {
+test('historical counts are precomputed hourly, correctly include NULL dates and isolate source sets', async () => {
   const { sqlite, seen, db } = createDatabase();
   insert(sqlite, 'a', 'bmkg-nowcast', 'warning', now - DAY, now - DAY, now + HOUR, now);
   insert(sqlite, 'b', 'bmkg-nowcast', 'warning', now - 31 * DAY, now - DAY, now + HOUR, now);
   insert(sqlite, 'c', 'bmkg-earthquakes', 'earthquake', now - DAY, now - DAY, null);
   insert(sqlite, 'd', 'bmkg-nowcast', 'warning', now - DAY, now - 31 * DAY, now + HOUR, now);
+  insert(sqlite, 'null-date', 'bmkg-nowcast', 'warning', now - DAY, null, null);
+  insert(sqlite, 'old-null', 'bmkg-nowcast', 'warning', now - 31 * DAY, null, null);
+  insert(sqlite, 'boundary', 'bmkg-nowcast', 'warning', now - 30 * DAY, now - 30 * DAY, null);
+  insert(sqlite, 'other', 'unapproved', 'warning', now - DAY, now - DAY, null);
   const sources = ['bmkg-earthquakes', 'bmkg-nowcast'];
-  assert.deepEqual(await readObservationCounts(db, sources, now), { warning: 1, earthquake: 1, incident: 0, hazard: 0 });
-  assert.equal(seen.filter(sql => sql.includes('GROUP BY kind')).length, 1);
+  const scans = () => seen.filter(sql => sql.includes('GROUP BY kind')).length;
+  assert.deepEqual(await readObservationCounts(db, sources, now), { counts: { warning: 2, earthquake: 1, incident: 0, hazard: 0 }, asOf: new Date(now).toISOString() });
+  assert.equal(scans(), 1);
   insert(sqlite, 'e', 'bmkg-nowcast', 'warning', now, now, now + HOUR, now);
-  assert.equal((await readObservationCounts(db, sources, now + 5 * 60_000)).warning, 1);
-  assert.equal(seen.filter(sql => sql.includes('GROUP BY kind')).length, 1);
-  assert.equal((await readObservationCounts(db, sources, now + 15 * 60_000)).warning, 2);
+  for (let minute = 5; minute < 60; minute += 5) {
+    const snapshot = await readObservationCounts(db, [...sources].reverse(), now + minute * 60_000);
+    assert.equal(snapshot.counts.warning, 2);
+    assert.equal(snapshot.asOf, new Date(now).toISOString());
+  }
+  assert.equal(scans(), 1);
+  assert.equal((await readObservationCounts(db, sources, now + HOUR)).counts.warning, 3);
+  assert.equal(scans(), 2);
+  assert.deepEqual((await readObservationCounts(db, ['bmkg-earthquakes'], now + HOUR)).counts, { warning: 0, earthquake: 1, incident: 0, hazard: 0 });
+  assert.equal(scans(), 3);
+  assert.equal((await readObservationCounts(db, [], now)).counts.warning, 0);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM publications WHERE key LIKE 'internal/observation-counts/%'").get()?.n, 2);
+  const sql = seen.find(sql => sql.includes('GROUP BY kind'))!;
+  const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + sql).all(...sources, new Date(now-30*DAY).toISOString(), new Date(now-30*DAY).toISOString(), ...sources, new Date(now-30*DAY).toISOString()) as Array<{detail:string}>;
+  assert.ok(plan.some(row => row.detail.includes('observations_source (source_id=? AND observed_at>?)')), JSON.stringify(plan));
+  assert.ok(plan.some(row => row.detail.includes('observations_source (source_id=? AND observed_at=?)')), JSON.stringify(plan));
+});
+
+test('overlapping refreshes share the previous snapshot instead of repeating a scan', async () => {
+  const { sqlite, seen, db } = createDatabase();
+  const sources = ['bmkg-nowcast'];
+  await readObservationCounts(db, sources, now);
+  insert(sqlite, 'a', sources[0], 'warning', now, now, now + 2*HOUR, now);
+  const results = await Promise.all([readObservationCounts(db, sources, now + HOUR), readObservationCounts(db, sources, now + HOUR)]);
   assert.equal(seen.filter(sql => sql.includes('GROUP BY kind')).length, 2);
-  assert.deepEqual(await readObservationCounts(db, ['bmkg-earthquakes'], now + 16 * 60_000), { warning: 0, earthquake: 1, incident: 0, hazard: 0 });
-  assert.equal(seen.filter(sql => sql.includes('GROUP BY kind')).length, 3);
-  assert.equal((await readObservationCounts(db, [], now)).warning, 0);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM publications WHERE key = ?').get('internal/observation-counts')?.n, 1);
+  assert.ok(results.some(result => result.counts.warning === 1));
+  assert.equal((await readObservationCounts(db, sources, now + HOUR)).counts.warning, 1);
+});
+
+test('a failed count scan releases its lease and a later retry recovers', async () => {
+  const { db } = createDatabase();
+  const failing = { prepare(sql: string) {
+    if (sql.includes('GROUP BY kind')) return { bind() { return { async all() { throw Error('simulated scan failure'); } }; } };
+    return db.prepare(sql);
+  } } as unknown as D1Database;
+  await assert.rejects(readObservationCounts(failing, ['bmkg-nowcast'], now), /simulated scan failure/);
+  assert.equal((await readObservationCounts(db, ['bmkg-nowcast'], now)).counts.warning, 0);
 });
 
 test('active warnings count only fresh current nowcast records using existing composite index', async () => {

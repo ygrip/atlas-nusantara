@@ -126,7 +126,7 @@ interface StateRow { source_id: string; last_success_at: string | null; last_err
 
 /** Re-aggregates everything stored (today's data included) into one snapshot, newest first, within each source's retention. */
 export async function buildStoredSnapshot(db: D1Database, sources: ScheduledHazardSource[], now: number): Promise<{ text: string; eventCount: number; warningCount: number } | undefined> {
-  const rows = await db.prepare('SELECT source_id, kind, payload_json FROM hazard_events ORDER BY occurred_at DESC LIMIT ?').bind(MAX_STORED_ROWS).all<StoredRow>();
+  const rows = await db.prepare('SELECT source_id, kind, payload_json FROM hazard_events ORDER BY occurred_at DESC, id DESC LIMIT ?').bind(MAX_STORED_ROWS).all<StoredRow>();
   const states = await db.prepare("SELECT source_id, last_success_at, last_error, last_record_count FROM source_state WHERE source_id LIKE 'hazard:%'").all<StateRow>();
   const storedEvents = rows.results.filter(row => row.kind === 'event').map(row => JSON.parse(row.payload_json) as StoredEvent);
   const warnings = rows.results.filter(row => row.kind === 'warning').map(row => JSON.parse(row.payload_json) as StoredWarning).filter(warning => !warning.skip && Date.parse(warning.expires) > now);
