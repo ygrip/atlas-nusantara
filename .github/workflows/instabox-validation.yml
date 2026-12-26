@@ -1,0 +1,113 @@
+name: Validate Atlas on InstaBox (no deploy)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: atlas-instabox-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.INSTABOX_CI_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: instabox-ci
+    timeout-minutes: 35
+    steps:
+      - name: Validate the exact main commit on InstaBox
+        shell: bash
+        env:
+          INSTABOX_CI_URL: ${{ secrets.INSTABOX_CI_URL }}
+          INSTABOX_CI_TOKEN: ${{ secrets.INSTABOX_CI_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${INSTABOX_CI_URL:?Configure the protected InstaBox endpoint URL}"
+          : "${INSTABOX_CI_TOKEN:?Configure the protected InstaBox endpoint token}"
+          base="${INSTABOX_CI_URL%/}"
+          if [[ ! "$base" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]+)?$ || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Invalid HTTPS endpoint or main commit SHA.' >&2
+            exit 1
+          fi
+          body=$(mktemp)
+          trap 'rm -f -- "$body"' EXIT
+          request() {
+            curl --disable --silent --show-error --proto '=https' --connect-timeout 15 --max-time 45 \
+              --max-filesize 65536 --header "Authorization: Bearer $INSTABOX_CI_TOKEN" \
+              --header "X-Instabox-CI-Token: $INSTABOX_CI_TOKEN" \
+              --output "$body" --write-out '%{http_code}' "$@"
+          }
+
+          # A readiness GET can wake the VM safely; never use the build POST to wake it.
+          wake_start=$SECONDS
+          wake_deadline=$((SECONDS + 180))
+          while :; do
+            remaining=$((wake_deadline - SECONDS))
+            if (( remaining <= 0 )); then
+              echo 'InstaBox readiness timed out; no build was submitted.' >&2
+              exit 1
+            fi
+            (( remaining <= 15 )) || remaining=15
+            code=$(curl --disable --silent --proto '=https' --connect-timeout 5 --max-time "$remaining" \
+              --max-filesize 65536 --header "Authorization: Bearer $INSTABOX_CI_TOKEN" --header "X-Instabox-CI-Token: $INSTABOX_CI_TOKEN" \
+              --output "$body" --write-out '%{http_code}' "$base/readyz") || code=000
+            case "$code" in
+              200)
+                jq -e '.ready == true' "$body" >/dev/null || {
+                  echo 'Invalid InstaBox readiness response; no build was submitted.' >&2
+                  exit 1
+                }
+                echo "InstaBox service ready after $((SECONDS - wake_start)) seconds."
+                break ;;
+              000|408|429|500|502|503|504)
+                remaining=$((wake_deadline - SECONDS))
+                if (( remaining > 5 )); then sleep 5
+                elif (( remaining > 0 )); then sleep "$remaining"
+                fi ;;
+              *)
+                echo "InstaBox readiness returned HTTP $code; no build was submitted." >&2
+                exit 1 ;;
+            esac
+          done
+
+          # Do not retry an ambiguous POST: it may already have queued a build.
+          payload=$(jq -cn --arg sha "$GITHUB_SHA" '{sha: $sha}')
+          if ! code=$(request --request POST --header 'Content-Type: application/json' \
+            --data "$payload" "$base/v1/builds"); then
+            echo 'InstaBox dispatch failed. Check the service before retrying.' >&2
+            exit 1
+          fi
+          if [[ "$code" != 202 ]]; then
+            echo "InstaBox dispatch did not return HTTP 202 (got $code)." >&2
+            exit 1
+          fi
+          id=$(jq -er '.id | strings | select(test("^[0-9a-f]{32}$"))' "$body")
+          echo "Accepted validation $id for $GITHUB_SHA."
+
+          deadline=$((SECONDS + 1800))
+          while (( SECONDS < deadline )); do
+            if ! code=$(request "$base/v1/builds/$id"); then
+              sleep 10
+              continue
+            fi
+            case "$code" in
+              200) ;;
+              502|503|504) sleep 10; continue ;;
+              *) echo "InstaBox build status returned HTTP $code." >&2; exit 1 ;;
+            esac
+            status=$(jq -er --arg sha "$GITHUB_SHA" '
+              select(.sha == $sha)
+              | select((.status == "passed" and .exit_code == 0) or
+                       (.status == "failed" and (.exit_code | type == "number")) or
+                       ((.status == "queued" or .status == "running") and .exit_code == null))
+              | .status
+            ' "$body")
+            case "$status" in
+              passed) echo "Atlas validation passed for $GITHUB_SHA."; exit 0 ;;
+              failed) echo "Atlas validation failed for $GITHUB_SHA (build $id)." >&2; exit 1 ;;
+              queued|running) sleep 10 ;;
+            esac
+          done
+          echo "Timed out waiting for Atlas validation $id." >&2
+          exit 1
