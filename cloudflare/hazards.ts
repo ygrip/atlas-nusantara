@@ -1,8 +1,9 @@
 // Per-source hazard schedule. Each source runs when its own interval is due (scripts/pipeline/sources/registry.mjs),
-// stores cleaned events in D1, then re-aggregates them into a bounded D1 JSON publication.
+// stores cleaned events in D1, then publishes today’s incidents and active warnings into a bounded D1 JSON publication.
 // Disabled unless HAZARD_SOURCE_IDS lists the sources an operator has reviewed (PetaBencana is CC BY-NC).
 import regionRecords from './generated/regions.json' with { type: 'json' };
 import { storePublication } from './publication.ts';
+import { hazardDayWindow } from '../src/lib/data/hazard-window.ts';
 import { createGazetteer } from '../scripts/pipeline/lib/gazetteer-core.mjs';
 import { buildSnapshot, fitSnapshot } from '../scripts/pipeline/lib/aggregate.mjs';
 import { reaggregate, retentionMap } from '../scripts/pipeline/lib/schedule.mjs';
@@ -121,16 +122,31 @@ async function runOne(db: D1Database, source: ScheduledHazardSource, context: Co
   }
 }
 
-interface StoredRow { source_id: string; kind: string; payload_json: string }
+interface StoredRow { payload_json: string }
 interface StateRow { source_id: string; last_success_at: string | null; last_error: string | null; last_record_count: number }
 
-/** Re-aggregates everything stored (today's data included) into one snapshot, newest first, within each source's retention. */
+/** Read only today's incident reports; active CAP warnings have their own expiry, not a day cutoff. */
 export async function buildStoredSnapshot(db: D1Database, sources: ScheduledHazardSource[], now: number): Promise<{ text: string; eventCount: number; warningCount: number } | undefined> {
-  const rows = await db.prepare('SELECT source_id, kind, payload_json FROM hazard_events ORDER BY occurred_at DESC LIMIT ?').bind(MAX_STORED_ROWS).all<StoredRow>();
-  const states = await db.prepare("SELECT source_id, last_success_at, last_error, last_record_count FROM source_state WHERE source_id LIKE 'hazard:%'").all<StateRow>();
-  const storedEvents = rows.results.filter(row => row.kind === 'event').map(row => JSON.parse(row.payload_json) as StoredEvent);
-  const warnings = rows.results.filter(row => row.kind === 'warning').map(row => JSON.parse(row.payload_json) as StoredWarning).filter(warning => !warning.skip && Date.parse(warning.expires) > now);
+  const window = hazardDayWindow(now);
+  const nowIso = new Date(now).toISOString();
   const eventSources = sources.filter(source => source.kind === 'event');
+  const warningSources = sources.filter(source => source.kind === 'warning');
+  const eventIds = eventSources.map(source => source.id);
+  const warningIds = warningSources.map(source => source.id);
+  const marks = (ids: string[]) => ids.map(() => '?').join(',');
+  const eventRows = eventIds.length
+    ? (await db.prepare("SELECT payload_json FROM hazard_events WHERE kind = 'event' AND occurred_at >= ? AND occurred_at <= ? AND source_id IN (" + marks(eventIds) + ") ORDER BY occurred_at DESC, id DESC LIMIT ?")
+      .bind(window.start, nowIso, ...eventIds, MAX_STORED_ROWS).all<StoredRow>()).results
+    : [];
+  // Never let a busy incident day crowd out warnings that started yesterday. Disabled
+  // sources, expired alerts, and future-effective alerts are not read into the projection.
+  const warningRows = warningIds.length
+    ? (await db.prepare("SELECT payload_json FROM hazard_events WHERE kind = 'warning' AND expires_at > ? AND occurred_at <= ? AND source_id IN (" + marks(warningIds) + ")")
+      .bind(nowIso, nowIso, ...warningIds).all<StoredRow>()).results
+    : [];
+  const states = await db.prepare("SELECT source_id, last_success_at, last_error, last_record_count FROM source_state WHERE source_id LIKE 'hazard:%'").all<StateRow>();
+  const storedEvents = eventRows.map(row => JSON.parse(row.payload_json) as StoredEvent);
+  const warnings = warningRows.map(row => JSON.parse(row.payload_json) as StoredWarning).filter(warning => !warning.skip && Date.parse(warning.effective) <= now && Date.parse(warning.expires) > now);
   const retention = retentionMap(EVENT_SOURCES.filter(source => eventSources.some(enabled => enabled.id === source.meta.id)));
   const events = reaggregate(storedEvents, [], retention, now);
   const metas = EVENT_SOURCES.filter(source => eventSources.some(enabled => enabled.id === source.meta.id)).map(source => source.meta);
@@ -153,13 +169,13 @@ export async function buildStoredSnapshot(db: D1Database, sources: ScheduledHaza
     warnings: { source: BMKG_CAP.name, sourceUrl: BMKG_CAP.url, termsUrl: BMKG_CAP.termsUrl, attribution: BMKG_CAP.attribution, coverage: warnings.length + ' active.', items: warnings },
     sourceMetas: metas, events, statuses
   });
-  const fitted = fitSnapshot(snapshot);
+  const fitted = fitSnapshot({ ...snapshot, events: { ...snapshot.events, window } });
   return { text: fitted.text, eventCount: fitted.snapshot.events.items.length, warningCount: warnings.length };
 }
 
 async function publish(db: D1Database, text: string, now: number): Promise<void> {
   const generatedAt = new Date(now).toISOString();
-  const validUntil = new Date(now + 15 * MINUTE_MS).toISOString();
+  const validUntil = new Date(Math.min(now + 15 * MINUTE_MS, Date.parse(hazardDayWindow(now).end))).toISOString();
   await storePublication(db, SNAPSHOT_KEY, text, generatedAt, validUntil);
 }
 

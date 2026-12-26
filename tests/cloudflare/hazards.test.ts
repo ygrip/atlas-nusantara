@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { hazardDayWindow, isHazardEventWindow, visibleHazardEvents } from '../../src/lib/data/hazard-window.ts';
 import { buildStoredSnapshot, enabledHazardIds, runHazardSchedule, type ScheduledHazardSource } from '../../cloudflare/hazards.ts';
 
 const now = Date.parse('2026-10-27T06:00:00Z');
@@ -12,6 +13,7 @@ function createDatabase(): D1Database {
   sqlite.exec(readFileSync('cloudflare/migrations/0001_initial.sql', 'utf8'));
   sqlite.exec(readFileSync('cloudflare/migrations/0004_hazard_events.sql', 'utf8'));
   sqlite.exec(readFileSync('cloudflare/migrations/0005_publications.sql', 'utf8'));
+  sqlite.exec(readFileSync('cloudflare/migrations/0009_hazard_query_indexes.sql', 'utf8'));
   function statement(sql: string, values: unknown[] = []) {
     return {
       bind(...bound: unknown[]) { return statement(sql, bound); },
@@ -178,4 +180,69 @@ test('the CAP collector downloads each alert once, bounds new downloads per run 
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('hazard indexes cover newest-first projection and source-specific retention without extra index count', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync('cloudflare/migrations/0004_hazard_events.sql', 'utf8'));
+  const old = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND tbl_name='hazard_events'").get()?.n;
+  db.exec(readFileSync('cloudflare/migrations/0009_hazard_query_indexes.sql', 'utf8'));
+  const after = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND tbl_name='hazard_events'").get()?.n;
+  assert.equal(after, old);
+  const recent = db.prepare('EXPLAIN QUERY PLAN SELECT source_id, kind, payload_json FROM hazard_events ORDER BY occurred_at DESC, id DESC LIMIT ?').all(3000) as Array<{detail:string}>;
+  assert.ok(recent.some(row => row.detail.includes('hazard_events_recent')), JSON.stringify(recent));
+  assert.ok(!recent.some(row => row.detail.includes('TEMP B-TREE')), JSON.stringify(recent));
+  const cleanup = db.prepare("EXPLAIN QUERY PLAN DELETE FROM hazard_events WHERE source_id = ? AND kind = 'event' AND occurred_at < ?").all('bnpb', new Date(now).toISOString()) as Array<{detail:string}>;
+  assert.ok(cleanup.some(row => row.detail.includes('hazard_events_source_kind_date') && row.detail.includes('kind=?')), JSON.stringify(cleanup));
+  db.close();
+});
+
+test('WIB midnight bounds live events but never drops an unexpired previous-day warning', async () => {
+  const db = createDatabase();
+  const env = { DB: db, HAZARD_SOURCE_IDS: 'bnpb,bmkg-cap' };
+  const boundary = Date.parse('2026-10-27T17:00:00.000Z'); // Oct 28 00:00 WIB
+  const sources = fakeSources([]).filter(source => source.id !== 'petabencana');
+  const events = [
+    { ...event('yesterday', 'BNPB DIBI', 0), occurredAt: new Date(boundary-1).toISOString() },
+    { ...event('today', 'BNPB DIBI', 0), occurredAt: new Date(boundary).toISOString() },
+    { ...event('future', 'BNPB DIBI', 0), occurredAt: new Date(boundary+3600_000).toISOString() }
+  ];
+  const yesterdayWarning = { ...warning('overnight', 60), effective: new Date(boundary-3600_000).toISOString(), expires: new Date(boundary+3600_000).toISOString() };
+  const expiredWarning = { ...yesterdayWarning, id: 'expired', expires: new Date(boundary).toISOString() };
+  const futureWarning = { ...yesterdayWarning, id: 'future-warning', effective: new Date(boundary+3600_000).toISOString(), expires: new Date(boundary+7200_000).toISOString() };
+  sources[0].collect = async () => ({ events, fetched: events.length, rejected: {} });
+  sources[1].collect = async () => ({ warnings: [yesterdayWarning, expiredWarning, futureWarning], fetched: 3, rejected: {} });
+  await runHazardSchedule(env, boundary, sources);
+  const result = await publishedHazards(db);
+  assert.deepEqual(result.events.items.map((item: {id:string}) => item.id), ['today']);
+  assert.deepEqual(result.events.window, { start: '2026-10-27T17:00:00.000Z', end: '2026-10-28T17:00:00.000Z', timeZone: 'Asia/Jakarta' });
+  assert.deepEqual(result.warnings.items.map((item: {id:string}) => item.id), ['overnight']);
+  // The old event remains stored, not removed by today's projection.
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM hazard_events WHERE id = 'yesterday'").first<{ count:number }>())?.count, 1);
+  // A disabled source must not leak its retained warnings.
+  const noWarning = await buildStoredSnapshot(db, [sources[0]], boundary);
+  assert.equal(JSON.parse(noWarning!.text).warnings.items.length, 0);
+  assert.ok(isHazardEventWindow(result.events.window));
+  assert.equal(visibleHazardEvents(result.events.items, result.events.window, boundary + 86_400_000).length, 0);
+  assert.equal(visibleHazardEvents(result.events.items, undefined, boundary + 86_400_000).length, 1);
+  assert.deepEqual(hazardDayWindow(boundary-1).end, result.events.window.start);
+});
+
+test('daily live snapshot validity is capped at the next WIB midnight', async () => {
+  const db = createDatabase();
+  const end = Date.parse('2026-10-27T17:00:00Z');
+  await runHazardSchedule({ DB: db, HAZARD_SOURCE_IDS: 'bnpb' }, end-60_000, fakeSources([]));
+  const row = await db.prepare('SELECT valid_until FROM publications WHERE key = ?').bind('data/observations/hazards.json').first<{valid_until:string}>();
+  assert.equal(row?.valid_until, new Date(end).toISOString());
+});
+
+test('today query uses bounded source/kind/date range without historical rows', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync('cloudflare/migrations/0004_hazard_events.sql', 'utf8'));
+  db.exec(readFileSync('cloudflare/migrations/0009_hazard_query_indexes.sql', 'utf8'));
+  const query = "SELECT payload_json FROM hazard_events WHERE kind = 'event' AND occurred_at >= ? AND occurred_at <= ? AND source_id IN (?,?) ORDER BY occurred_at DESC, id DESC LIMIT ?";
+  const bounds = [hazardDayWindow(now).start, new Date(now).toISOString(), 'bnpb', 'antara', 3000] as const;
+  const plan = db.prepare('EXPLAIN QUERY PLAN ' + query).all(...bounds) as Array<{detail:string}>;
+  assert.ok(plan.some(row => row.detail.includes('hazard_events_source_kind_date') && row.detail.includes('occurred_at>? AND occurred_at<?')), JSON.stringify(plan));
+  db.close();
 });
